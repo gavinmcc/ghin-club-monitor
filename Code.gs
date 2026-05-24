@@ -1,0 +1,437 @@
+/**
+ * GHIN Club Posting Monitor — Google Apps Script
+ *
+ * Sheets used (auto-created on first run):
+ *   Config     — key/value: email, password, static_token, lookback_days, scores_per_golfer,
+ *                 email_recipients (comma-sep), email_subject, email_send_on_refresh (true/false)
+ *   Roster     — A: GHIN#, B: Name (you fill this in)
+ *   Dashboard  — computed stats per golfer (auto-written)
+ *   RawScores  — flat list of recent scores (auto-written, used for the dashboard)
+ *
+ * Menu: "GHIN" → "Refresh now" / "Email dashboard now" / "Set up nightly refresh"
+ */
+
+const GHIN_BASE = 'https://api2.ghin.com/api/v1';
+
+// Static app bearer used by the GHIN web app. Capture your own from ghin.com:
+//   1. Log in at https://www.ghin.com/login
+//   2. DevTools → Network → click any api2.ghin.com request
+//   3. Copy the value after 'Bearer ' in the Authorization request header
+// Paste it into Config!static_token (preferred) or replace this default.
+const DEFAULT_STATIC_TOKEN = 'PASTE_GHIN_BEARER_TOKEN_HERE';
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('GHIN')
+    .addItem('Refresh now', 'refreshAll')
+    .addItem('Email dashboard now', 'emailDashboard')
+    .addItem('Set up weekly refresh', 'installTrigger')
+    .addItem('First-time setup', 'firstTimeSetup')
+    .addToUi();
+}
+
+function firstTimeSetup() {
+  const ss = SpreadsheetApp.getActive();
+  ensureSheet_(ss, 'Config', [
+    ['key', 'value'],
+    ['email', 'your-ghin-email@example.com'],
+    ['password', 'your-ghin-password'],
+    ['static_token', DEFAULT_STATIC_TOKEN],
+    ['lookback_days', 90],
+    ['scores_per_golfer', 20],
+    ['email_recipients', 'someone@example.com, another@example.com'],
+    ['email_subject', 'GHIN Club Posting Dashboard'],
+    ['email_send_on_refresh', 'false'],
+  ]);
+  ensureConfigKeys_(ss, [
+    ['email_recipients', 'someone@example.com, another@example.com'],
+    ['email_subject', 'GHIN Club Posting Dashboard'],
+    ['email_send_on_refresh', 'false'],
+  ]);
+  ensureSheet_(ss, 'Roster', [['GHIN#', 'Name']]);
+  ensureSheet_(ss, 'Dashboard', [[
+    'Name', 'GHIN#', 'Index', 'Last Post', 'Days Since',
+    'Posts 30d', 'Posts 90d', 'Avg Gap (days)', 'Home %', 'Status',
+  ]]);
+  ensureSheet_(ss, 'RawScores', [[
+    'GHIN#', 'Name', 'Played On', 'Score', 'Differential',
+    'Course', 'Tees', 'Type', 'Posted On',
+  ]]);
+  SpreadsheetApp.getUi().alert(
+    'Setup complete.\n\n' +
+    '1) Fill in Config!B2:B3 with your GHIN login.\n' +
+    '2) Paste GHIN numbers + names into Roster.\n' +
+    '3) GHIN → Refresh now.'
+  );
+}
+
+function refreshAll() {
+  const ss = SpreadsheetApp.getActive();
+  const cfg = readConfig_(ss);
+  const roster = readRoster_(ss);
+  if (!roster.length) {
+    SpreadsheetApp.getUi().alert('Roster is empty. Add GHIN numbers + names to the Roster sheet.');
+    return;
+  }
+
+  const userToken = login_(cfg);
+  const rawRows = [];
+  const dashRows = [];
+  const now = new Date();
+
+  roster.forEach((m, i) => {
+    try {
+      const scores = fetchScores_(m.ghin, cfg.scoresPerGolfer, userToken, cfg.staticToken);
+      scores.forEach(s => rawRows.push([
+        m.ghin, m.name, s.played_at, s.adjusted_gross_score,
+        s.differential, s.course_name, s.tee_name, s.is_home ? 'Home' : 'Away', s.posted_at,
+      ]));
+      dashRows.push(computeStats_(m, scores, now));
+      Utilities.sleep(400); // be polite
+    } catch (e) {
+      dashRows.push([m.name, m.ghin, '', '', '', '', '', '', '', 'ERROR: ' + e.message]);
+    }
+  });
+
+  writeBlock_(ss, 'RawScores', 2, rawRows, 9);
+  writeBlock_(ss, 'Dashboard', 2, dashRows, 10);
+  formatDashboard_(ss);
+  ss.toast('Refreshed ' + roster.length + ' golfers', 'GHIN', 5);
+
+  if (String(cfg.emailSendOnRefresh).toLowerCase() === 'true') {
+    try { sendDashboardEmail_(ss, cfg); } catch (e) { console.log('Email failed: ' + e.message); }
+  }
+}
+
+function login_(cfg) {
+  const res = UrlFetchApp.fetch(GHIN_BASE + '/golfer_login.json', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { Authorization: 'Bearer ' + cfg.staticToken },
+    payload: JSON.stringify({
+      user: { email_or_ghin: cfg.email, password: cfg.password, remember_me: 'true' },
+      token: 'aki', source: 'GHINcom',
+    }),
+    muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() >= 300) {
+    throw new Error('Login failed (' + res.getResponseCode() + '): ' + res.getContentText().slice(0, 200));
+  }
+  const j = JSON.parse(res.getContentText());
+  const tok = j.golfer_user && j.golfer_user.golfer_user_token;
+  if (!tok) throw new Error('Login response missing token');
+  return tok;
+}
+
+function fetchScores_(ghin, n, userToken, staticToken) {
+  const url = GHIN_BASE + '/golfers/' + encodeURIComponent(ghin) +
+              '/scores.json?source=GHINcom&statuses=Validated&from_date_played=' +
+              isoDaysAgo_(365) + '&page=1&per_page=' + n;
+  const res = UrlFetchApp.fetch(url, {
+    headers: { Authorization: 'Bearer ' + (userToken || staticToken) },
+    muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() >= 300) {
+    throw new Error('Scores fetch failed (' + res.getResponseCode() + ')');
+  }
+  const j = JSON.parse(res.getContentText());
+  const recent = (j.recent_scores && j.recent_scores.scores) || [];
+  const revision = (j.revision_scores && j.revision_scores.scores) || [];
+  const raw = recent.concat(revision);
+  return raw.map(s => ({
+    played_at: s.played_at,
+    adjusted_gross_score: s.adjusted_gross_score,
+    differential: s.differential,
+    course_name: s.course_name,
+    tee_name: s.tee_name,
+    is_home: !!s.posted_on_home_course,
+    posted_at: s.posted_at || s.created_at,
+  }));
+}
+
+function computeStats_(m, scores, now) {
+  if (!scores.length) {
+    return [m.name, m.ghin, '', '', '', 0, 0, '', '', 'No scores in last year'];
+  }
+  const sorted = scores.slice().sort((a, b) => new Date(b.played_at) - new Date(a.played_at));
+  const last = new Date(sorted[0].played_at);
+  const daysSince = Math.floor((now - last) / 86400000);
+
+  const within = (days) => sorted.filter(s => (now - new Date(s.played_at)) / 86400000 <= days);
+  const last30 = within(30).length;
+  const last90 = within(90).length;
+
+  let avgGap = '';
+  if (sorted.length >= 2) {
+    const gaps = [];
+    for (let i = 0; i < sorted.length - 1; i++) {
+      gaps.push((new Date(sorted[i].played_at) - new Date(sorted[i + 1].played_at)) / 86400000);
+    }
+    avgGap = Math.round(gaps.reduce((a, b) => a + b, 0) / gaps.length);
+  }
+
+  const homeCt = sorted.filter(s => s.is_home).length;
+  const homePct = Math.round((homeCt / sorted.length) * 100);
+
+  let status = 'OK';
+  if (daysSince > 60) status = 'Inactive';
+  else if (daysSince > 30) status = 'Slow';
+  if (sorted.length >= 5 && homePct < 20) status = 'Mostly away — check';
+
+  return [m.name, m.ghin, '', formatDate_(last), daysSince, last30, last90, avgGap, homePct, status];
+}
+
+function formatDashboard_(ss) {
+  const sh = ss.getSheetByName('Dashboard');
+  const last = sh.getLastRow();
+  if (last < 2) return;
+  const range = sh.getRange(2, 5, last - 1, 1); // Days Since column
+  const rules = [
+    SpreadsheetApp.newConditionalFormatRule().whenNumberGreaterThan(60)
+      .setBackground('#f4cccc').setRanges([range]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenNumberBetween(31, 60)
+      .setBackground('#fff2cc').setRanges([range]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenNumberLessThanOrEqualTo(30)
+      .setBackground('#d9ead3').setRanges([range]).build(),
+  ];
+  sh.setConditionalFormatRules(rules);
+  sh.setFrozenRows(1);
+  sh.autoResizeColumns(1, 10);
+}
+
+function installTrigger() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === 'refreshAll') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('refreshAll').timeBased()
+    .onWeekDay(ScriptApp.WeekDay.MONDAY).atHour(5).create();
+  SpreadsheetApp.getUi().alert('Weekly refresh installed (runs Mondays ~5 AM).');
+}
+
+// ---------- helpers ----------
+function ensureSheet_(ss, name, header) {
+  let sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  if (sh.getLastRow() === 0) sh.getRange(1, 1, header.length, header[0].length).setValues(header);
+}
+function readConfig_(ss) {
+  const sh = ss.getSheetByName('Config');
+  const last = sh.getLastRow();
+  const v = last >= 2 ? sh.getRange(2, 1, last - 1, 2).getValues() : [];
+  const map = {}; v.forEach(r => { if (r[0]) map[r[0]] = r[1]; });
+  return {
+    email: map.email, password: map.password,
+    staticToken: map.static_token || DEFAULT_STATIC_TOKEN,
+    lookbackDays: Number(map.lookback_days) || 90,
+    scoresPerGolfer: Number(map.scores_per_golfer) || 20,
+    emailRecipients: map.email_recipients || '',
+    emailSubject: map.email_subject || 'GHIN Club Posting Dashboard',
+    emailSendOnRefresh: map.email_send_on_refresh,
+  };
+}
+function ensureConfigKeys_(ss, kvs) {
+  const sh = ss.getSheetByName('Config');
+  const last = sh.getLastRow();
+  const existing = last >= 2 ? sh.getRange(2, 1, last - 1, 1).getValues().map(r => r[0]) : [];
+  const missing = kvs.filter(([k]) => existing.indexOf(k) < 0);
+  if (missing.length) {
+    sh.getRange(sh.getLastRow() + 1, 1, missing.length, 2).setValues(missing);
+  }
+}
+function readRoster_(ss) {
+  const sh = ss.getSheetByName('Roster');
+  const last = sh.getLastRow();
+  if (last < 2) return [];
+  return sh.getRange(2, 1, last - 1, 2).getValues()
+    .filter(r => r[0]).map(r => ({ ghin: String(r[0]).trim(), name: r[1] }));
+}
+function writeBlock_(ss, name, startRow, rows, cols) {
+  const sh = ss.getSheetByName(name);
+  if (sh.getLastRow() >= startRow) {
+    sh.getRange(startRow, 1, sh.getLastRow() - startRow + 1, cols).clearContent();
+  }
+  if (rows.length) sh.getRange(startRow, 1, rows.length, cols).setValues(rows);
+}
+function isoDaysAgo_(d) {
+  const t = new Date(); t.setDate(t.getDate() - d);
+  return Utilities.formatDate(t, 'UTC', 'yyyy-MM-dd');
+}
+function formatDate_(d) {
+  return Utilities.formatDate(d, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+}
+
+function debugGhin() {
+  const ss = SpreadsheetApp.getActive();
+  const cfg = readConfig_(ss);
+  const log = (s) => console.log(s);
+
+  log('1) Config:');
+  log('   email: ' + (cfg.email || '(empty)'));
+  log('   password: ' + (cfg.password ? '***set***' : '(empty)'));
+  log('   static_token length: ' + (cfg.staticToken ? cfg.staticToken.length : 0));
+
+  log('2) Login attempt...');
+  let token;
+  try {
+    const res = UrlFetchApp.fetch(GHIN_BASE + '/golfer_login.json', {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { Authorization: 'Bearer ' + cfg.staticToken },
+      payload: JSON.stringify({
+        user: { email_or_ghin: cfg.email, password: cfg.password, remember_me: 'true' },
+        token: 'aki', source: 'GHINcom',
+      }),
+      muteHttpExceptions: true,
+    });
+    log('   HTTP ' + res.getResponseCode());
+    const body = res.getContentText();
+    log('   body (first 400): ' + body.slice(0, 400));
+    if (res.getResponseCode() < 300) {
+      const j = JSON.parse(body);
+      token = j.golfer_user && j.golfer_user.golfer_user_token;
+      log('   golfer_user_token: ' + (token ? token.slice(0, 20) + '...' : 'MISSING'));
+      log('   top-level keys: ' + Object.keys(j).join(', '));
+    }
+  } catch (e) {
+    log('   EXCEPTION: ' + e.message);
+    return;
+  }
+
+  const roster = readRoster_(ss);
+  log('3) Roster size: ' + roster.length);
+  if (!roster.length) { log('   ROSTER EMPTY — add GHIN# + Name rows'); return; }
+  const ghin = roster[0].ghin;
+  log('   testing first golfer: ' + ghin);
+
+  log('4) Scores fetch...');
+  try {
+    const url = GHIN_BASE + '/golfers/' + encodeURIComponent(ghin) +
+                '/scores.json?source=GHINcom&statuses=Validated&from_date_played=' +
+                isoDaysAgo_(365) + '&page=1&per_page=20';
+    const res = UrlFetchApp.fetch(url, {
+      headers: { Authorization: 'Bearer ' + (token || cfg.staticToken) },
+      muteHttpExceptions: true,
+    });
+    log('   HTTP ' + res.getResponseCode());
+    const body = res.getContentText();
+    log('   body (first 800): ' + body.slice(0, 800));
+    if (res.getResponseCode() < 300) {
+      const j = JSON.parse(body);
+      log('   top-level keys: ' + Object.keys(j).join(', '));
+      const recent = (j.recent_scores && j.recent_scores.scores) || [];
+      const revision = (j.revision_scores && j.revision_scores.scores) || [];
+      log('   recent_scores.scores: ' + recent.length);
+      log('   revision_scores.scores: ' + revision.length);
+      log('   9_hole_score: ' + JSON.stringify(j['9_hole_score']).slice(0, 200));
+      log('   score_history_stats: ' + JSON.stringify(j.score_history_stats).slice(0, 300));
+      const all = recent.concat(revision);
+      if (all.length) {
+        log('   first score keys: ' + Object.keys(all[0]).join(', '));
+        log('   played_at values: ' + all.map(s => s.played_at).join(', '));
+      }
+    }
+  } catch (e) {
+    log('   EXCEPTION: ' + e.message);
+  }
+}
+
+// ---------- email ----------
+function emailDashboard() {
+  const ss = SpreadsheetApp.getActive();
+  const cfg = readConfig_(ss);
+  if (!cfg.emailRecipients) {
+    SpreadsheetApp.getUi().alert('No recipients. Set Config!email_recipients (comma-separated).');
+    return;
+  }
+  sendDashboardEmail_(ss, cfg);
+  ss.toast('Email sent to ' + cfg.emailRecipients, 'GHIN', 5);
+}
+
+function sendDashboardEmail_(ss, cfg) {
+  const sh = ss.getSheetByName('Dashboard');
+  const last = sh.getLastRow();
+  if (last < 2) throw new Error('Dashboard is empty — run Refresh first.');
+  const headers = sh.getRange(1, 1, 1, 10).getValues()[0];
+  const rows = sh.getRange(2, 1, last - 1, 10).getValues();
+
+  // Sort by Days Since desc (worst posters first); blanks last.
+  rows.sort((a, b) => {
+    const x = typeof a[4] === 'number' ? a[4] : -1;
+    const y = typeof b[4] === 'number' ? b[4] : -1;
+    return y - x;
+  });
+
+  const html = buildDashboardHtml_(headers, rows, cfg);
+  const recipients = cfg.emailRecipients.split(/[,;]+/).map(s => s.trim()).filter(Boolean).join(',');
+  MailApp.sendEmail({
+    to: recipients,
+    subject: cfg.emailSubject + ' — ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd'),
+    htmlBody: html,
+  });
+}
+
+function buildDashboardHtml_(headers, rows, cfg) {
+  const bgFor = (days) => {
+    if (typeof days !== 'number') return '#ffffff';
+    if (days > 60) return '#f4cccc';
+    if (days > 30) return '#fff2cc';
+    return '#d9ead3';
+  };
+  const esc = (v) => String(v == null ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  const th = headers.map(h => '<th style="padding:6px 10px;border:1px solid #ccc;background:#eee;text-align:left;font-family:Arial,sans-serif;font-size:13px;">' + esc(h) + '</th>').join('');
+  const tr = rows.map(r => {
+    const days = r[4];
+    const bg = bgFor(days);
+    const tds = r.map((c, i) => {
+      const cellBg = i === 4 ? bg : '#ffffff';
+      const val = (c instanceof Date) ? Utilities.formatDate(c, Session.getScriptTimeZone(), 'yyyy-MM-dd') : c;
+      return '<td style="padding:6px 10px;border:1px solid #ccc;background:' + cellBg + ';font-family:Arial,sans-serif;font-size:13px;">' + esc(val) + '</td>';
+    }).join('');
+    return '<tr>' + tds + '</tr>';
+  }).join('');
+
+  const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'EEEE, MMM d, yyyy');
+  const sheetUrl = SpreadsheetApp.getActive().getUrl();
+
+  // Summary stats across all rows
+  const total = rows.length;
+  let active = 0, slow = 0, inactive = 0, noData = 0, posts30Sum = 0, posts30N = 0;
+  rows.forEach(r => {
+    const d = r[4];
+    if (typeof d !== 'number') { noData++; }
+    else if (d <= 30) active++;
+    else if (d <= 60) slow++;
+    else inactive++;
+    if (typeof r[5] === 'number') { posts30Sum += r[5]; posts30N++; }
+  });
+  const avg30 = posts30N ? (posts30Sum / posts30N).toFixed(1) : '—';
+  const pill = (label, count, color) =>
+    '<span style="display:inline-block;padding:4px 10px;margin-right:6px;border-radius:12px;background:' +
+    color + ';color:#222;font-size:12px;font-weight:600;">' + label + ': ' + count + '</span>';
+  const summary =
+    '<div style="margin:10px 0 14px 0;">' +
+    pill('Active (&le;30d)', active, '#d9ead3') +
+    pill('Slow (31-60d)', slow, '#fff2cc') +
+    pill('Inactive (&gt;60d)', inactive, '#f4cccc') +
+    (noData ? pill('No data', noData, '#e0e0e0') : '') +
+    '<span style="display:inline-block;padding:4px 10px;margin-left:6px;color:#555;font-size:12px;">' +
+    'Avg posts/golfer in last 30d: <b>' + avg30 + '</b> &middot; Total: <b>' + total + '</b></span>' +
+    '</div>';
+
+  return [
+    '<div style="font-family:Arial,sans-serif;color:#222;">',
+    '<h2 style="margin:0 0 8px 0;">GHIN Club Posting Dashboard</h2>',
+    '<div style="color:#666;font-size:12px;margin-bottom:6px;">' + today + ' &middot; sorted by days since last post (worst first)</div>',
+    summary,
+    '<table style="border-collapse:collapse;border:1px solid #ccc;">',
+    '<thead><tr>' + th + '</tr></thead>',
+    '<tbody>' + tr + '</tbody>',
+    '</table>',
+    '<p style="font-size:12px;color:#666;margin-top:14px;">',
+    '<a href="' + sheetUrl + '">Open the full sheet</a> for raw scores and history.',
+    '</p>',
+    '</div>',
+  ].join('');
+}
