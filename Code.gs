@@ -66,44 +66,84 @@ function firstTimeSetup() {
 }
 
 function refreshAll() {
+  const t0 = Date.now();
+  console.log('=== refreshAll start ===');
   const ss = SpreadsheetApp.getActive();
   const cfg = readConfig_(ss);
+  console.log('Config: email=' + (cfg.email || '(empty)') +
+              ', password=' + (cfg.password ? 'set' : 'EMPTY') +
+              ', static_token=' + (cfg.staticToken ? cfg.staticToken.length + ' chars' : 'EMPTY') +
+              ', recipients=' + (cfg.emailRecipients || '(none)') +
+              ', send_on_refresh=' + cfg.emailSendOnRefresh);
   const roster = readRoster_(ss);
+  console.log('Roster size: ' + roster.length);
   if (!roster.length) {
+    console.log('ABORT: roster empty');
     SpreadsheetApp.getUi().alert('Roster is empty. Add GHIN numbers + names to the Roster sheet.');
     return;
   }
 
-  const userToken = login_(cfg);
+  let userToken;
+  try {
+    userToken = login_(cfg);
+    console.log('Login OK, jwt=' + (userToken ? userToken.slice(0, 16) + '...' : 'MISSING'));
+  } catch (e) {
+    console.log('LOGIN FAILED: ' + e.message);
+    SpreadsheetApp.getUi().alert('Login failed: ' + e.message + '\n\nCheck Config email/password and static_token.');
+    throw e;
+  }
+
   const rawRows = [];
   const dashRows = [];
   const now = new Date();
+  let okCount = 0, errCount = 0;
 
   roster.forEach((m, i) => {
     try {
       const scores = fetchScores_(m.ghin, cfg.scoresPerGolfer, userToken, cfg.staticToken);
+      console.log('  [' + (i + 1) + '/' + roster.length + '] ' + m.name + ' (' + m.ghin + '): ' + scores.length + ' scores');
       scores.forEach(s => rawRows.push([
         m.ghin, m.name, s.played_at, s.adjusted_gross_score,
         s.differential, s.course_name, s.tee_name, s.is_home ? 'Home' : 'Away', s.posted_at,
       ]));
       dashRows.push(computeStats_(m, scores, now));
+      okCount++;
       Utilities.sleep(400); // be polite
     } catch (e) {
+      console.log('  [' + (i + 1) + '/' + roster.length + '] ' + m.name + ' (' + m.ghin + '): ERROR ' + e.message);
       dashRows.push([m.name, m.ghin, '', '', '', '', '', '', '', 'ERROR: ' + e.message]);
+      errCount++;
     }
   });
+
+  console.log('Fetched: ' + okCount + ' OK, ' + errCount + ' errors, ' + rawRows.length + ' total score rows');
 
   writeBlock_(ss, 'RawScores', 2, rawRows, 9);
   writeBlock_(ss, 'Dashboard', 2, dashRows, 10);
   formatDashboard_(ss);
-  ss.toast('Refreshed ' + roster.length + ' golfers', 'GHIN', 5);
+  console.log('Sheets written; toast');
+  ss.toast('Refreshed ' + roster.length + ' golfers (' + errCount + ' errors)', 'GHIN', 5);
 
   if (String(cfg.emailSendOnRefresh).toLowerCase() === 'true') {
-    try { sendDashboardEmail_(ss, cfg); } catch (e) { console.log('Email failed: ' + e.message); }
+    console.log('Email auto-send enabled, calling sendDashboardEmail_');
+    try {
+      sendDashboardEmail_(ss, cfg);
+      console.log('Email sent to: ' + cfg.emailRecipients);
+    } catch (e) {
+      console.log('EMAIL FAILED: ' + e.message);
+    }
+  } else {
+    console.log('Email auto-send disabled (email_send_on_refresh=' + cfg.emailSendOnRefresh + ')');
   }
+  console.log('=== refreshAll done in ' + ((Date.now() - t0) / 1000).toFixed(1) + 's ===');
 }
 
 function login_(cfg) {
+  if (!cfg.email) throw new Error('Config!email is empty');
+  if (!cfg.password) throw new Error('Config!password is empty');
+  if (!cfg.staticToken || cfg.staticToken === 'PASTE_GHIN_BEARER_TOKEN_HERE') {
+    throw new Error('Config!static_token is empty or placeholder — capture from ghin.com DevTools');
+  }
   const res = UrlFetchApp.fetch(GHIN_BASE + '/golfer_login.json', {
     method: 'post',
     contentType: 'application/json',
@@ -114,12 +154,15 @@ function login_(cfg) {
     }),
     muteHttpExceptions: true,
   });
-  if (res.getResponseCode() >= 300) {
-    throw new Error('Login failed (' + res.getResponseCode() + '): ' + res.getContentText().slice(0, 200));
+  const code = res.getResponseCode();
+  const body = res.getContentText();
+  console.log('login_ HTTP ' + code + ', body[0:300]: ' + body.slice(0, 300));
+  if (code >= 300) {
+    throw new Error('Login failed (' + code + '): ' + body.slice(0, 200));
   }
-  const j = JSON.parse(res.getContentText());
+  const j = JSON.parse(body);
   const tok = j.golfer_user && j.golfer_user.golfer_user_token;
-  if (!tok) throw new Error('Login response missing token');
+  if (!tok) throw new Error('Login response missing golfer_user_token; keys: ' + Object.keys(j).join(','));
   return tok;
 }
 
