@@ -24,6 +24,7 @@ const DEFAULT_STATIC_TOKEN = 'PASTE_GHIN_BEARER_TOKEN_HERE';
 // email the full trace to the active user only. Set/cleared by refreshAllDebug().
 let __debugActive = false;
 let __debugBuf = [];
+let __debugSampledScore = false;
 function log_(msg) {
   console.log(msg);
   if (__debugActive) {
@@ -54,16 +55,19 @@ function firstTimeSetup() {
     ['email_recipients', 'someone@example.com, another@example.com'],
     ['email_subject', 'GHIN Club Posting Dashboard'],
     ['email_send_on_refresh', 'false'],
+    ['exceptional_threshold', -3],
   ]);
   ensureConfigKeys_(ss, [
     ['email_recipients', 'someone@example.com, another@example.com'],
     ['email_subject', 'GHIN Club Posting Dashboard'],
     ['email_send_on_refresh', 'false'],
+    ['exceptional_threshold', -3],
   ]);
   ensureSheet_(ss, 'Roster', [['GHIN#', 'Name']]);
   ensureSheet_(ss, 'Dashboard', [[
     'Name', 'GHIN#', 'Index', 'Last Post', 'Days Since',
     'Posts 30d', 'Posts 90d', 'Avg Gap (days)', 'Home %', 'Status',
+    'Last 5 Net Scores',
   ]]);
   ensureSheet_(ss, 'RawScores', [[
     'GHIN#', 'Name', 'Played On', 'Score', 'Differential',
@@ -123,7 +127,7 @@ function refreshAll() {
       Utilities.sleep(400); // be polite
     } catch (e) {
       log_('  [' + (i + 1) + '/' + roster.length + '] ' + m.name + ' (' + m.ghin + '): ERROR ' + e.message);
-      dashRows.push([m.name, m.ghin, '', '', '', '', '', '', '', 'ERROR: ' + e.message]);
+      dashRows.push([m.name, m.ghin, '', '', '', '', '', '', '', 'ERROR: ' + e.message, '']);
       errCount++;
     }
   });
@@ -131,12 +135,15 @@ function refreshAll() {
   log_('Fetched: ' + okCount + ' OK, ' + errCount + ' errors, ' + rawRows.length + ' total score rows');
 
   writeBlock_(ss, 'RawScores', 2, rawRows, 9);
-  writeBlock_(ss, 'Dashboard', 2, dashRows, 10);
+  writeBlock_(ss, 'Dashboard', 2, dashRows, 11);
+  applyToParBackgrounds_(ss, dashRows, cfg.exceptionalThreshold);
   formatDashboard_(ss);
   log_('Sheets written; toast');
   ss.toast('Refreshed ' + roster.length + ' golfers (' + errCount + ' errors)', 'GHIN', 5);
 
-  if (String(cfg.emailSendOnRefresh).toLowerCase() === 'true') {
+  if (__debugActive) {
+    log_('Debug mode active — suppressing normal recipients email');
+  } else if (String(cfg.emailSendOnRefresh).toLowerCase() === 'true') {
     log_('Email auto-send enabled, calling sendDashboardEmail_');
     try {
       sendDashboardEmail_(ss, cfg);
@@ -153,6 +160,7 @@ function refreshAll() {
 function refreshAllDebug() {
   __debugActive = true;
   __debugBuf = [];
+  __debugSampledScore = false;
   const me = Session.getActiveUser().getEmail();
   log_('=== DEBUG MODE — emailing trace to ' + me + ' only ===');
   let err = null;
@@ -168,10 +176,9 @@ function refreshAllDebug() {
   let body = '<p style="color:#666;font-family:Arial,sans-serif;font-size:12px;">DEBUG run — visible only to you.</p>';
   try {
     const sh = ss.getSheetByName('Dashboard');
-    const last = sh.getLastRow();
-    if (last >= 2) {
-      const headers = sh.getRange(1, 1, 1, 10).getValues()[0];
-      const rows = sh.getRange(2, 1, last - 1, 10).getValues();
+    if (sh.getLastRow() >= 2) {
+      const headers = sh.getRange(1, 1, 1, 11).getValues()[0];
+      const rows = sh.getRange(2, 1, sh.getLastRow() - 1, 11).getValues();
       rows.sort((a, b) => {
         const x = typeof a[4] === 'number' ? a[4] : -1;
         const y = typeof b[4] === 'number' ? b[4] : -1;
@@ -241,6 +248,14 @@ function fetchScores_(ghin, n, userToken, staticToken) {
   const recent = (j.recent_scores && j.recent_scores.scores) || [];
   const revision = (j.revision_scores && j.revision_scores.scores) || [];
   const raw = recent.concat(revision);
+  if (__debugActive && raw.length && !__debugSampledScore) {
+    __debugSampledScore = true;
+    log_('SAMPLE response top-level keys: ' + Object.keys(j).join(', '));
+    log_('SAMPLE score[0] keys: ' + Object.keys(raw[0]).join(', '));
+    log_('SAMPLE score[0] hi-related: ' + JSON.stringify(
+      Object.keys(raw[0]).filter(k => /hi|index|hand/i.test(k))
+        .reduce((a, k) => { a[k] = raw[0][k]; return a; }, {})));
+  }
   return raw.map(s => ({
     played_at: s.played_at,
     adjusted_gross_score: s.adjusted_gross_score,
@@ -249,13 +264,16 @@ function fetchScores_(ghin, n, userToken, staticToken) {
     tee_name: s.tee_name,
     is_home: !!s.posted_on_home_course,
     posted_at: s.posted_at || s.created_at,
-    hi_display: s.hi_display,
+    hi_display: s.handicap_index_display,
+    to_par: s.to_par_display_value,
+    course_handicap: s.course_handicap,
+    holes: Number(s.number_of_holes) || 18,
   }));
 }
 
 function computeStats_(m, scores, now) {
   if (!scores.length) {
-    return [m.name, m.ghin, '', '', '', 0, 0, '', '', 'No scores in last year'];
+    return [m.name, m.ghin, '', '', '', 0, 0, '', '', 'No scores in last year', ''];
   }
   const sorted = scores.slice().sort((a, b) => new Date(b.played_at) - new Date(a.played_at));
   const last = new Date(sorted[0].played_at);
@@ -283,7 +301,48 @@ function computeStats_(m, scores, now) {
   if (sorted.length >= 5 && homePct < 20) status = 'Mostly away — check';
 
   const hi = sorted[0].hi_display || '';
-  return [m.name, m.ghin, hi, formatDate_(last), daysSince, last30, last90, avgGap, homePct, status];
+  const toParStr = sorted
+    .filter(s => s.holes === 18)
+    .slice(0, 5)
+    .map(s => {
+      const gross = parseToPar_(s.to_par);
+      const ch = parseInt(s.course_handicap, 10);
+      if (gross === null || isNaN(ch)) return s.to_par || '';
+      return formatToPar_(gross - ch) + ' (' + ch + ')';
+    })
+    .filter(Boolean)
+    .join(', ');
+  return [m.name, m.ghin, hi, formatDate_(last), daysSince, last30, last90, avgGap, homePct, status, toParStr];
+}
+
+function formatToPar_(v) {
+  if (v === 0) return 'E';
+  return v > 0 ? '+' + v : String(v);
+}
+function parseToPar_(t) {
+  if (!t) return null;
+  t = String(t).trim().replace(/\s*\([^)]*\)$/, '');
+  if (t === 'E') return 0;
+  const m = t.match(/^([+-])(\d+)$/);
+  if (!m) return null;
+  return parseInt(m[2], 10) * (m[1] === '-' ? -1 : 1);
+}
+function hasExceptional_(text, threshold) {
+  if (!text) return false;
+  const t0 = (threshold === undefined || threshold === null) ? -3 : threshold;
+  return String(text).split(/,\s*/).some(t => {
+    const v = parseToPar_(t);
+    return v !== null && v <= t0;
+  });
+}
+function applyToParBackgrounds_(ss, dashRows, threshold) {
+  if (!dashRows.length) return;
+  const sh = ss.getSheetByName('Dashboard');
+  // Ensure header exists for col 11
+  const hdrCell = sh.getRange(1, 11);
+  hdrCell.setValue('Last 5 Net Scores').setFontWeight('bold');
+  const bgs = dashRows.map(r => [hasExceptional_(r[10], threshold) ? '#fff2cc' : '#ffffff']);
+  sh.getRange(2, 11, bgs.length, 1).setBackgrounds(bgs);
 }
 
 function formatDashboard_(ss) {
@@ -332,6 +391,7 @@ function readConfig_(ss) {
     emailRecipients: map.email_recipients || '',
     emailSubject: map.email_subject || 'GHIN Club Posting Dashboard',
     emailSendOnRefresh: map.email_send_on_refresh,
+    exceptionalThreshold: map.exceptional_threshold !== '' && map.exceptional_threshold !== undefined ? Number(map.exceptional_threshold) : -3,
   };
 }
 function ensureConfigKeys_(ss, kvs) {
@@ -456,8 +516,8 @@ function sendDashboardEmail_(ss, cfg) {
   const sh = ss.getSheetByName('Dashboard');
   const last = sh.getLastRow();
   if (last < 2) throw new Error('Dashboard is empty — run Refresh first.');
-  const headers = sh.getRange(1, 1, 1, 10).getValues()[0];
-  const rows = sh.getRange(2, 1, last - 1, 10).getValues();
+  const headers = sh.getRange(1, 1, 1, 11).getValues()[0];
+  const rows = sh.getRange(2, 1, last - 1, 11).getValues();
 
   // Sort by Days Since desc (worst posters first); blanks last.
   rows.sort((a, b) => {
@@ -486,11 +546,25 @@ function buildDashboardHtml_(headers, rows, cfg) {
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
   const th = headers.map(h => '<th style="padding:6px 10px;border:1px solid #ccc;background:#eee;text-align:left;font-family:Arial,sans-serif;font-size:13px;">' + esc(h) + '</th>').join('');
+  const threshold = (cfg.exceptionalThreshold === undefined || cfg.exceptionalThreshold === null) ? -3 : cfg.exceptionalThreshold;
+  const renderToPar = (text) => {
+    if (!text) return '';
+    return String(text).split(/,\s*/).map(t => {
+      const v = parseToPar_(t);
+      if (v !== null && v <= threshold) {
+        return '<span style="background:#fff2cc;padding:1px 5px;border-radius:3px;font-weight:600;">' + esc(t) + '</span>';
+      }
+      return esc(t);
+    }).join(', ');
+  };
   const tr = rows.map(r => {
     const days = r[4];
     const bg = bgFor(days);
     const tds = r.map((c, i) => {
       const cellBg = i === 4 ? bg : '#ffffff';
+      if (i === 10) {
+        return '<td style="padding:6px 10px;border:1px solid #ccc;background:#ffffff;font-family:Arial,sans-serif;font-size:13px;">' + renderToPar(c) + '</td>';
+      }
       const val = (c instanceof Date) ? Utilities.formatDate(c, Session.getScriptTimeZone(), 'yyyy-MM-dd') : c;
       return '<td style="padding:6px 10px;border:1px solid #ccc;background:' + cellBg + ';font-family:Arial,sans-serif;font-size:13px;">' + esc(val) + '</td>';
     }).join('');
