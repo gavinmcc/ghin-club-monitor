@@ -20,10 +20,22 @@ const GHIN_BASE = 'https://api2.ghin.com/api/v1';
 // Paste it into Config!static_token (preferred) or replace this default.
 const DEFAULT_STATIC_TOKEN = 'PASTE_GHIN_BEARER_TOKEN_HERE';
 
+// Debug mode: when active, log_() also captures into __debugBuf so we can
+// email the full trace to the active user only. Set/cleared by refreshAllDebug().
+let __debugActive = false;
+let __debugBuf = [];
+function log_(msg) {
+  console.log(msg);
+  if (__debugActive) {
+    __debugBuf.push(new Date().toISOString().slice(11, 19) + ' ' + msg);
+  }
+}
+
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('GHIN')
     .addItem('Refresh now', 'refreshAll')
+    .addItem('Refresh (debug — email me)', 'refreshAllDebug')
     .addItem('Email dashboard now', 'emailDashboard')
     .addItem('Set up weekly refresh', 'installTrigger')
     .addItem('First-time setup', 'firstTimeSetup')
@@ -67,18 +79,18 @@ function firstTimeSetup() {
 
 function refreshAll() {
   const t0 = Date.now();
-  console.log('=== refreshAll start ===');
+  log_('=== refreshAll start ===');
   const ss = SpreadsheetApp.getActive();
   const cfg = readConfig_(ss);
-  console.log('Config: email=' + (cfg.email || '(empty)') +
+  log_('Config: email=' + (cfg.email || '(empty)') +
               ', password=' + (cfg.password ? 'set' : 'EMPTY') +
               ', static_token=' + (cfg.staticToken ? cfg.staticToken.length + ' chars' : 'EMPTY') +
               ', recipients=' + (cfg.emailRecipients || '(none)') +
               ', send_on_refresh=' + cfg.emailSendOnRefresh);
   const roster = readRoster_(ss);
-  console.log('Roster size: ' + roster.length);
+  log_('Roster size: ' + roster.length);
   if (!roster.length) {
-    console.log('ABORT: roster empty');
+    log_('ABORT: roster empty');
     SpreadsheetApp.getUi().alert('Roster is empty. Add GHIN numbers + names to the Roster sheet.');
     return;
   }
@@ -86,9 +98,9 @@ function refreshAll() {
   let userToken;
   try {
     userToken = login_(cfg);
-    console.log('Login OK, jwt=' + (userToken ? userToken.slice(0, 16) + '...' : 'MISSING'));
+    log_('Login OK, jwt=' + (userToken ? userToken.slice(0, 16) + '...' : 'MISSING'));
   } catch (e) {
-    console.log('LOGIN FAILED: ' + e.message);
+    log_('LOGIN FAILED: ' + e.message);
     SpreadsheetApp.getUi().alert('Login failed: ' + e.message + '\n\nCheck Config email/password and static_token.');
     throw e;
   }
@@ -101,7 +113,7 @@ function refreshAll() {
   roster.forEach((m, i) => {
     try {
       const scores = fetchScores_(m.ghin, cfg.scoresPerGolfer, userToken, cfg.staticToken);
-      console.log('  [' + (i + 1) + '/' + roster.length + '] ' + m.name + ' (' + m.ghin + '): ' + scores.length + ' scores');
+      log_('  [' + (i + 1) + '/' + roster.length + '] ' + m.name + ' (' + m.ghin + '): ' + scores.length + ' scores');
       scores.forEach(s => rawRows.push([
         m.ghin, m.name, s.played_at, s.adjusted_gross_score,
         s.differential, s.course_name, s.tee_name, s.is_home ? 'Home' : 'Away', s.posted_at,
@@ -110,32 +122,80 @@ function refreshAll() {
       okCount++;
       Utilities.sleep(400); // be polite
     } catch (e) {
-      console.log('  [' + (i + 1) + '/' + roster.length + '] ' + m.name + ' (' + m.ghin + '): ERROR ' + e.message);
+      log_('  [' + (i + 1) + '/' + roster.length + '] ' + m.name + ' (' + m.ghin + '): ERROR ' + e.message);
       dashRows.push([m.name, m.ghin, '', '', '', '', '', '', '', 'ERROR: ' + e.message]);
       errCount++;
     }
   });
 
-  console.log('Fetched: ' + okCount + ' OK, ' + errCount + ' errors, ' + rawRows.length + ' total score rows');
+  log_('Fetched: ' + okCount + ' OK, ' + errCount + ' errors, ' + rawRows.length + ' total score rows');
 
   writeBlock_(ss, 'RawScores', 2, rawRows, 9);
   writeBlock_(ss, 'Dashboard', 2, dashRows, 10);
   formatDashboard_(ss);
-  console.log('Sheets written; toast');
+  log_('Sheets written; toast');
   ss.toast('Refreshed ' + roster.length + ' golfers (' + errCount + ' errors)', 'GHIN', 5);
 
   if (String(cfg.emailSendOnRefresh).toLowerCase() === 'true') {
-    console.log('Email auto-send enabled, calling sendDashboardEmail_');
+    log_('Email auto-send enabled, calling sendDashboardEmail_');
     try {
       sendDashboardEmail_(ss, cfg);
-      console.log('Email sent to: ' + cfg.emailRecipients);
+      log_('Email sent to: ' + cfg.emailRecipients);
     } catch (e) {
-      console.log('EMAIL FAILED: ' + e.message);
+      log_('EMAIL FAILED: ' + e.message);
     }
   } else {
-    console.log('Email auto-send disabled (email_send_on_refresh=' + cfg.emailSendOnRefresh + ')');
+    log_('Email auto-send disabled (email_send_on_refresh=' + cfg.emailSendOnRefresh + ')');
   }
-  console.log('=== refreshAll done in ' + ((Date.now() - t0) / 1000).toFixed(1) + 's ===');
+  log_('=== refreshAll done in ' + ((Date.now() - t0) / 1000).toFixed(1) + 's ===');
+}
+
+function refreshAllDebug() {
+  __debugActive = true;
+  __debugBuf = [];
+  const me = Session.getActiveUser().getEmail();
+  log_('=== DEBUG MODE — emailing trace to ' + me + ' only ===');
+  let err = null;
+  try {
+    refreshAll();
+  } catch (e) {
+    err = e;
+    log_('refreshAll threw: ' + e.message);
+  }
+  // Build email: dashboard HTML + log buffer in <pre>.
+  const ss = SpreadsheetApp.getActive();
+  const cfg = readConfig_(ss);
+  let body = '<p style="color:#666;font-family:Arial,sans-serif;font-size:12px;">DEBUG run — visible only to you.</p>';
+  try {
+    const sh = ss.getSheetByName('Dashboard');
+    const last = sh.getLastRow();
+    if (last >= 2) {
+      const headers = sh.getRange(1, 1, 1, 10).getValues()[0];
+      const rows = sh.getRange(2, 1, last - 1, 10).getValues();
+      rows.sort((a, b) => {
+        const x = typeof a[4] === 'number' ? a[4] : -1;
+        const y = typeof b[4] === 'number' ? b[4] : -1;
+        return y - x;
+      });
+      body += buildDashboardHtml_(headers, rows, cfg);
+    }
+  } catch (e) {
+    body += '<p>Dashboard render failed: ' + e.message + '</p>';
+  }
+  const logHtml = '<h3 style="font-family:Arial,sans-serif;margin-top:24px;">Trace</h3>' +
+    '<pre style="font-family:Menlo,monospace;font-size:11px;background:#f6f6f6;padding:10px;border:1px solid #ddd;white-space:pre-wrap;">' +
+    __debugBuf.map(l => l.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')).join('\n') +
+    '</pre>';
+  MailApp.sendEmail({
+    to: me,
+    subject: '[DEBUG] ' + (cfg.emailSubject || 'GHIN Dashboard') + ' — ' +
+      Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm') +
+      (err ? ' — FAILED' : ''),
+    htmlBody: body + logHtml,
+  });
+  __debugActive = false;
+  __debugBuf = [];
+  if (err) throw err;
 }
 
 function login_(cfg) {
@@ -156,7 +216,7 @@ function login_(cfg) {
   });
   const code = res.getResponseCode();
   const body = res.getContentText();
-  console.log('login_ HTTP ' + code + ', body[0:300]: ' + body.slice(0, 300));
+  log_('login_ HTTP ' + code + ', body[0:300]: ' + body.slice(0, 300));
   if (code >= 300) {
     throw new Error('Login failed (' + code + '): ' + body.slice(0, 200));
   }
@@ -189,6 +249,7 @@ function fetchScores_(ghin, n, userToken, staticToken) {
     tee_name: s.tee_name,
     is_home: !!s.posted_on_home_course,
     posted_at: s.posted_at || s.created_at,
+    hi_display: s.hi_display,
   }));
 }
 
@@ -221,7 +282,8 @@ function computeStats_(m, scores, now) {
   else if (daysSince > 30) status = 'Slow';
   if (sorted.length >= 5 && homePct < 20) status = 'Mostly away — check';
 
-  return [m.name, m.ghin, '', formatDate_(last), daysSince, last30, last90, avgGap, homePct, status];
+  const hi = sorted[0].hi_display || '';
+  return [m.name, m.ghin, hi, formatDate_(last), daysSince, last30, last90, avgGap, homePct, status];
 }
 
 function formatDashboard_(ss) {
