@@ -55,13 +55,13 @@ function firstTimeSetup() {
     ['email_recipients', 'someone@example.com, another@example.com'],
     ['email_subject', 'GHIN Club Posting Dashboard'],
     ['email_send_on_refresh', 'false'],
-    ['exceptional_threshold', -3],
+    ['exceptional_threshold', -5],
   ]);
   ensureConfigKeys_(ss, [
     ['email_recipients', 'someone@example.com, another@example.com'],
     ['email_subject', 'GHIN Club Posting Dashboard'],
     ['email_send_on_refresh', 'false'],
-    ['exceptional_threshold', -3],
+    ['exceptional_threshold', -5],
   ]);
   ensureSheet_(ss, 'Roster', [['GHIN#', 'Name']]);
   ensureSheet_(ss, 'Dashboard', [[
@@ -255,6 +255,13 @@ function fetchScores_(ghin, n, userToken, staticToken) {
     log_('SAMPLE score[0] hi-related: ' + JSON.stringify(
       Object.keys(raw[0]).filter(k => /hi|index|hand/i.test(k))
         .reduce((a, k) => { a[k] = raw[0][k]; return a; }, {})));
+    log_('SAMPLE holes info (first 5): ' + JSON.stringify(
+      raw.slice(0, 5).map(s => ({
+        holes: s.number_of_holes,
+        played: s.number_of_played_holes,
+        to_par: s.to_par_display_value,
+        ch: s.course_handicap
+      }))));
   }
   return raw.map(s => ({
     played_at: s.played_at,
@@ -268,6 +275,7 @@ function fetchScores_(ghin, n, userToken, staticToken) {
     to_par: s.to_par_display_value,
     course_handicap: s.course_handicap,
     holes: Number(s.number_of_holes) || 18,
+    holes_played: Number(s.number_of_played_holes) || Number(s.number_of_holes) || 18,
   }));
 }
 
@@ -302,7 +310,7 @@ function computeStats_(m, scores, now) {
 
   const hi = sorted[0].hi_display || '';
   const toParStr = sorted
-    .filter(s => s.holes === 18)
+    .filter(s => s.holes_played === 18)
     .slice(0, 5)
     .map(s => {
       const gross = parseToPar_(s.to_par);
@@ -329,7 +337,7 @@ function parseToPar_(t) {
 }
 function hasExceptional_(text, threshold) {
   if (!text) return false;
-  const t0 = (threshold === undefined || threshold === null) ? -3 : threshold;
+  const t0 = (threshold === undefined || threshold === null) ? -5 : threshold;
   return String(text).split(/,\s*/).some(t => {
     const v = parseToPar_(t);
     return v !== null && v <= t0;
@@ -391,7 +399,7 @@ function readConfig_(ss) {
     emailRecipients: map.email_recipients || '',
     emailSubject: map.email_subject || 'GHIN Club Posting Dashboard',
     emailSendOnRefresh: map.email_send_on_refresh,
-    exceptionalThreshold: map.exceptional_threshold !== '' && map.exceptional_threshold !== undefined ? Number(map.exceptional_threshold) : -3,
+    exceptionalThreshold: map.exceptional_threshold !== '' && map.exceptional_threshold !== undefined ? Number(map.exceptional_threshold) : -5,
   };
 }
 function ensureConfigKeys_(ss, kvs) {
@@ -546,7 +554,7 @@ function buildDashboardHtml_(headers, rows, cfg) {
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
   const th = headers.map(h => '<th style="padding:6px 10px;border:1px solid #ccc;background:#eee;text-align:left;font-family:Arial,sans-serif;font-size:13px;">' + esc(h) + '</th>').join('');
-  const threshold = (cfg.exceptionalThreshold === undefined || cfg.exceptionalThreshold === null) ? -3 : cfg.exceptionalThreshold;
+  const threshold = (cfg.exceptionalThreshold === undefined || cfg.exceptionalThreshold === null) ? -5 : cfg.exceptionalThreshold;
   const renderToPar = (text) => {
     if (!text) return '';
     return String(text).split(/,\s*/).map(t => {

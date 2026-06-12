@@ -177,7 +177,7 @@ Key/value pairs. Row 1 is a header (`key`, `value`). All other rows are
 | `email_recipients` | string | — | Comma- or semicolon-separated recipient list |
 | `email_subject` | string | `"GHIN Club Posting Dashboard"` | Subject line prefix |
 | `email_send_on_refresh` | string | `"false"` | If `"true"`, auto-emails after each refresh |
-| `exceptional_threshold` | number | `-3` | Net-to-par threshold for yellow highlighting. Scores at or below this value are highlighted. |
+| `exceptional_threshold` | number | `-5` | Net-to-par threshold for yellow highlighting. Scores at or below this value are highlighted. |
 
 `ensureConfigKeys_` is called on every `firstTimeSetup` run and appends any
 missing keys without overwriting existing ones (idempotent).
@@ -287,7 +287,7 @@ works for both raw `to_par_display_value` strings and the formatted
 `"net (course_hcp)"` strings.
 
 `hasExceptional_(text, threshold)` splits on `/, \s*/`, parses each token, and
-returns true if any parsed value ≤ threshold (default −3).
+returns true if any parsed value ≤ threshold (default −5).
 
 The threshold is configurable via `Config!exceptional_threshold`. Negative
 values mean under par; lower (more negative) = harder to trigger.
