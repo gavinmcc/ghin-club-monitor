@@ -193,13 +193,12 @@ function refreshAllDebug() {
     '<pre style="font-family:Menlo,monospace;font-size:11px;background:#f6f6f6;padding:10px;border:1px solid #ddd;white-space:pre-wrap;">' +
     __debugBuf.map(l => l.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')).join('\n') +
     '</pre>';
-  MailApp.sendEmail({
-    to: me,
-    subject: '[DEBUG] ' + (cfg.emailSubject || 'GHIN Dashboard') + ' — ' +
-      Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm') +
-      (err ? ' — FAILED' : ''),
-    htmlBody: body + logHtml,
-  });
+  const dbgSubject = '[DEBUG] ' + (cfg.emailSubject || 'GHIN Dashboard') + ' — ' +
+    Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm') +
+    (err ? ' — FAILED' : '');
+  GmailApp.sendEmail(me, dbgSubject,
+    'Open in an HTML client.',
+    { htmlBody: body + logHtml, name: 'GHIN Club Monitor (debug)' });
   __debugActive = false;
   __debugBuf = [];
   if (err) throw err;
@@ -536,11 +535,10 @@ function sendDashboardEmail_(ss, cfg) {
 
   const html = buildDashboardHtml_(headers, rows, cfg);
   const recipients = cfg.emailRecipients.split(/[,;]+/).map(s => s.trim()).filter(Boolean).join(',');
-  MailApp.sendEmail({
-    to: recipients,
-    subject: cfg.emailSubject + ' — ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd'),
-    htmlBody: html,
-  });
+  const subject = cfg.emailSubject + ' — ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  GmailApp.sendEmail(recipients, subject,
+    'Open this email in an HTML-capable client to see the dashboard.',
+    { htmlBody: html, name: 'GHIN Club Monitor' });
 }
 
 function buildDashboardHtml_(headers, rows, cfg) {
