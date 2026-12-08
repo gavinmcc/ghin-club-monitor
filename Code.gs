@@ -16,6 +16,10 @@
 
 const GHIN_BASE = 'https://api2.ghin.com/api/v1';
 
+// Golfers with no score played within this many days (or ever) are left off
+// the Dashboard, RawScores and email. They stay on the Roster.
+const OMIT_INACTIVE_DAYS = 730;
+
 // Static app bearer used by the GHIN web app. Capture your own from ghin.com:
 //   1. Log in at https://www.ghin.com/login
 //   2. DevTools → Network → click any api2.ghin.com request
@@ -96,8 +100,10 @@ function refreshAll(e) {
   const ss = SpreadsheetApp.getActive();
   const cfg = readConfig_(ss);
   // Time-driven triggers pass an event object; menu runs don't. Only the
-  // scheduled run honours the pause, so "Refresh now" still works off-season.
-  if (e && e.triggerUid) {
+  // scheduled run honours the pause, so "Refresh now" still works off-season,
+  // and manual runs email only the person running them.
+  const scheduled = !!(e && e.triggerUid);
+  if (scheduled) {
     const now = new Date();
     if (cfg.pausedUntil && now < cfg.pausedUntil) {
       log_('SKIP: scheduled refresh paused until ' + formatDate_(cfg.pausedUntil));
@@ -135,12 +141,25 @@ function refreshAll(e) {
   const rawRows = [];
   const dashRows = [];
   const now = new Date();
-  let okCount = 0, errCount = 0;
+  let okCount = 0, errCount = 0, omitCount = 0;
 
   roster.forEach((m, i) => {
     try {
       const scores = fetchScores_(m.ghin, cfg.scoresPerGolfer, userToken, cfg.staticToken);
       log_('  [' + (i + 1) + '/' + roster.length + '] ' + m.name + ' (' + m.ghin + '): ' + scores.length + ' scores');
+      // GHIN's from_date_played doesn't filter every bucket, so judge by the
+      // actual dates returned; only re-fetch wider if nothing came back.
+      let last = lastPlayed_(scores);
+      if (!last) {
+        Utilities.sleep(400);
+        last = lastPlayed_(fetchScores_(m.ghin, 1, userToken, cfg.staticToken, OMIT_INACTIVE_DAYS));
+      }
+      if (!last || (now - last) / 86400000 > OMIT_INACTIVE_DAYS) {
+        log_('    omitted: last played ' + (last ? formatDate_(last) : 'never'));
+        omitCount++;
+        Utilities.sleep(400);
+        return;
+      }
       scores.forEach(s => rawRows.push([
         m.ghin, m.name, s.played_at, s.adjusted_gross_score,
         s.differential, s.course_name, s.tee_name, s.is_home ? 'Home' : 'Away', s.posted_at,
@@ -155,22 +174,25 @@ function refreshAll(e) {
     }
   });
 
-  log_('Fetched: ' + okCount + ' OK, ' + errCount + ' errors, ' + rawRows.length + ' total score rows');
+  log_('Fetched: ' + okCount + ' OK, ' + errCount + ' errors, ' + omitCount + ' omitted, ' +
+       rawRows.length + ' total score rows');
 
   writeBlock_(ss, 'RawScores', 2, rawRows, 9);
   writeBlock_(ss, 'Dashboard', 2, dashRows, 11);
   applyToParBackgrounds_(ss, dashRows, cfg.exceptionalThreshold);
   formatDashboard_(ss);
   log_('Sheets written; toast');
-  ss.toast('Refreshed ' + roster.length + ' golfers (' + errCount + ' errors)', 'GHIN', 5);
+  ss.toast('Refreshed ' + okCount + ' golfers (' + errCount + ' errors, ' + omitCount +
+           ' omitted as inactive 2+ years)', 'GHIN', 5);
 
   if (__debugActive) {
     log_('Debug mode active — suppressing normal recipients email');
   } else if (String(cfg.emailSendOnRefresh).toLowerCase() === 'true') {
-    log_('Email auto-send enabled, calling sendDashboardEmail_');
+    const to = scheduled ? null : Session.getActiveUser().getEmail();
+    log_('Email auto-send enabled, calling sendDashboardEmail_' + (to ? ' (test run, to ' + to + ' only)' : ''));
     try {
-      sendDashboardEmail_(ss, cfg);
-      log_('Email sent to: ' + cfg.emailRecipients);
+      sendDashboardEmail_(ss, cfg, to);
+      log_('Email sent to: ' + (to || cfg.emailRecipients));
     } catch (e) {
       log_('EMAIL FAILED: ' + e.message);
     }
@@ -255,10 +277,10 @@ function login_(cfg) {
   return tok;
 }
 
-function fetchScores_(ghin, n, userToken, staticToken) {
+function fetchScores_(ghin, n, userToken, staticToken, days) {
   const url = GHIN_BASE + '/golfers/' + encodeURIComponent(ghin) +
               '/scores.json?source=GHINcom&statuses=Validated&from_date_played=' +
-              isoDaysAgo_(365) + '&page=1&per_page=' + n;
+              isoDaysAgo_(days || 365) + '&page=1&per_page=' + n;
   const res = UrlFetchApp.fetch(url, {
     headers: { Authorization: 'Bearer ' + (userToken || staticToken) },
     muteHttpExceptions: true,
@@ -299,6 +321,13 @@ function fetchScores_(ghin, n, userToken, staticToken) {
     holes: Number(s.number_of_holes) || 18,
     holes_played: Number(s.number_of_played_holes) || Number(s.number_of_holes) || 18,
   }));
+}
+
+function lastPlayed_(scores) {
+  return scores.reduce((a, s) => {
+    const d = new Date(s.played_at);
+    return isNaN(d) || (a && a >= d) ? a : d;
+  }, null);
 }
 
 function computeStats_(m, scores, now) {
@@ -566,7 +595,9 @@ function emailDashboard() {
   ss.toast('Email sent to ' + cfg.emailRecipients, 'GHIN', 5);
 }
 
-function sendDashboardEmail_(ss, cfg) {
+// testTo: if set, send only to this address with a [TEST] subject instead of
+// the configured recipients.
+function sendDashboardEmail_(ss, cfg, testTo) {
   const sh = ss.getSheetByName('Dashboard');
   const last = sh.getLastRow();
   if (last < 2) throw new Error('Dashboard is empty — run Refresh first.');
@@ -581,8 +612,9 @@ function sendDashboardEmail_(ss, cfg) {
   });
 
   const html = buildDashboardHtml_(headers, rows, cfg);
-  const recipients = cfg.emailRecipients.split(/[,;]+/).map(s => s.trim()).filter(Boolean).join(',');
-  const subject = cfg.emailSubject + ' — ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  const recipients = testTo ||
+    cfg.emailRecipients.split(/[,;]+/).map(s => s.trim()).filter(Boolean).join(',');
+  const subject = (testTo ? '[TEST] ' : '') + cfg.emailSubject + ' — ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
   GmailApp.sendEmail(recipients, subject,
     'Open this email in an HTML-capable client to see the dashboard.',
     { htmlBody: html, name: 'GHIN Club Monitor' });

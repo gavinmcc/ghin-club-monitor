@@ -273,6 +273,7 @@ Applied in order (last match wins for the "Mostly away" check):
 
 | Condition | Status |
 |---|---|
+| No scores in last 2 years (or ever) | Omitted from Dashboard, RawScores and email (stays on Roster) |
 | No scores in last year | `"No scores in last year"` |
 | Days since last post > 60 | `"Inactive"` |
 | Days since last post > 30 | `"Slow"` |
