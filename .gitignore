@@ -6,3 +6,6 @@
 
 # Roster dumps contain member names, GHIN numbers and emails
 *.csv
+
+# Your own Apps Script project ID; copy from .clasp.json.example
+.clasp.json

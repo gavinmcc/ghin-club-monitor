@@ -79,11 +79,12 @@ reload the Sheet, then run **GHIN → First-time setup** to add any new Config
 keys. Existing values are left alone. The weekly trigger doesn't need to be
 reinstalled.
 
-To deploy from a clone with [clasp](https://github.com/google/clasp), replace
-the `scriptId` in `.clasp.json` with your own (Apps Script editor → Project
-Settings → Script ID), then:
+To deploy from a clone with [clasp](https://github.com/google/clasp), copy
+`.clasp.json.example` to `.clasp.json` (git-ignored) and set `scriptId` to your
+own (Apps Script editor → Project Settings → Script ID), then:
 
 ```
+cp .clasp.json.example .clasp.json   # then edit scriptId
 npx @google/clasp login
 npx @google/clasp push
 ```
