@@ -486,7 +486,7 @@ running "First-time setup" again is always safe and self-healing.
 | `appsscript.json` | Apps Script manifest (runtime: V8, timezone, OAuth scopes) |
 | `README.md` | User-facing setup and usage guide |
 | `SPEC.md` | This file |
-| `dump_vashon_roster.py` | Standalone Python script to dump club roster to CSV via GHIN API |
+| `dump_club_roster.py` | Standalone Python script to dump club roster to CSV via GHIN API |
 | `vashon_active_men_2026-06-10*.csv` | Cached Vashon Men's active roster (data file, not tracked in prod) |
 | `vashon_active_women_2026-06-10*.csv` | Cached Vashon Women's active roster (data file, not tracked in prod) |
 

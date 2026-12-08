@@ -2,7 +2,7 @@
 """Dump Vashon Island G&CC roster (Men's + Women's) to CSV.
 
 Usage:
-  GHIN_JWT=eyJ... python3 dump_vashon_roster.py [outfile.csv]
+  GHIN_JWT=eyJ... python3 dump_club_roster.py [outfile.csv]
 
 Get a fresh JWT by running printJwt() in your Apps Script project, or capture
 from ghin.com DevTools (an Authorization: Bearer eyJ... header on any
