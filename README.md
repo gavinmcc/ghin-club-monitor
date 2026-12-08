@@ -48,6 +48,20 @@ skips the off-season when score posting is inactive.
 8. **GHIN → Set up weekly refresh** to schedule it (Mondays ~5 AM). Scheduled
    runs email everyone in `email_recipients`.
 
+### Getting the roster
+
+`dump_club_roster.py` pulls a club's full member list from GHIN into a CSV
+you can paste from (GHIN# is the `ghin` column):
+
+```
+GHIN_JWT=eyJ... python3 dump_club_roster.py 16087 16507 -o roster.csv
+```
+
+Pass one or more club IDs (default: Vashon Island G&CC Men's + Women's). The
+JWT is the `Authorization: Bearer eyJ...` header from any `api2.ghin.com`
+request in ghin.com DevTools. The CSV contains member emails — `*.csv` is
+git-ignored so it won't be committed.
+
 ## Menu
 
 | Item | What it does | Who gets email |
