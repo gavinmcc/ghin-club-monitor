@@ -3,3 +3,6 @@
 *.swo
 .vscode/
 .idea/
+
+# Roster dumps contain member names, GHIN numbers and emails
+*.csv
