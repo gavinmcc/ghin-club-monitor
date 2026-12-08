@@ -3,7 +3,10 @@
  *
  * Sheets used (auto-created on first run):
  *   Config     — key/value: email, password, static_token, lookback_days, scores_per_golfer,
- *                 email_recipients (comma-sep), email_subject, email_send_on_refresh (true/false)
+ *                 email_recipients (comma-sep), email_subject, email_send_on_refresh (true/false),
+ *                 paused_until (yyyy-MM-dd; scheduled refreshes skip until this date),
+ *                 inactive_season_start / inactive_season_end (MM-dd; scheduled refreshes
+ *                 skip every year in this window — default is WA Golf's Nov 15 → Mar 1)
  *   Roster     — A: GHIN#, B: Name (you fill this in)
  *   Dashboard  — computed stats per golfer (auto-written)
  *   RawScores  — flat list of recent scores (auto-written, used for the dashboard)
@@ -56,12 +59,18 @@ function firstTimeSetup() {
     ['email_subject', 'GHIN Club Posting Dashboard'],
     ['email_send_on_refresh', 'false'],
     ['exceptional_threshold', -5],
+    ['paused_until', ''],
+    ['inactive_season_start', "'11-15"],
+    ['inactive_season_end', "'03-01"],
   ]);
   ensureConfigKeys_(ss, [
     ['email_recipients', 'someone@example.com, another@example.com'],
     ['email_subject', 'GHIN Club Posting Dashboard'],
     ['email_send_on_refresh', 'false'],
     ['exceptional_threshold', -5],
+    ['paused_until', ''],
+    ['inactive_season_start', "'11-15"],
+    ['inactive_season_end', "'03-01"],
   ]);
   ensureSheet_(ss, 'Roster', [['GHIN#', 'Name']]);
   ensureSheet_(ss, 'Dashboard', [[
@@ -81,11 +90,25 @@ function firstTimeSetup() {
   );
 }
 
-function refreshAll() {
+function refreshAll(e) {
   const t0 = Date.now();
   log_('=== refreshAll start ===');
   const ss = SpreadsheetApp.getActive();
   const cfg = readConfig_(ss);
+  // Time-driven triggers pass an event object; menu runs don't. Only the
+  // scheduled run honours the pause, so "Refresh now" still works off-season.
+  if (e && e.triggerUid) {
+    const now = new Date();
+    if (cfg.pausedUntil && now < cfg.pausedUntil) {
+      log_('SKIP: scheduled refresh paused until ' + formatDate_(cfg.pausedUntil));
+      return;
+    }
+    if (inInactiveSeason_(now, cfg.inactiveSeasonStart, cfg.inactiveSeasonEnd)) {
+      log_('SKIP: inactive posting season (' + cfg.inactiveSeasonStart.join('-') +
+           ' to ' + cfg.inactiveSeasonEnd.join('-') + ')');
+      return;
+    }
+  }
   log_('Config: email=' + (cfg.email || '(empty)') +
               ', password=' + (cfg.password ? 'set' : 'EMPTY') +
               ', static_token=' + (cfg.staticToken ? cfg.staticToken.length + ' chars' : 'EMPTY') +
@@ -399,7 +422,31 @@ function readConfig_(ss) {
     emailSubject: map.email_subject || 'GHIN Club Posting Dashboard',
     emailSendOnRefresh: map.email_send_on_refresh,
     exceptionalThreshold: map.exceptional_threshold !== '' && map.exceptional_threshold !== undefined ? Number(map.exceptional_threshold) : -5,
+    pausedUntil: parseConfigDate_(map.paused_until),
+    inactiveSeasonStart: parseMonthDay_(map.inactive_season_start),
+    inactiveSeasonEnd: parseMonthDay_(map.inactive_season_end),
   };
+}
+function parseConfigDate_(v) {
+  if (!v) return null;
+  if (v instanceof Date) return v;
+  const m = String(v).trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
+}
+// Returns [month, day] from 'MM-dd' text, or from a Date if Sheets auto-converted it.
+function parseMonthDay_(v) {
+  if (!v) return null;
+  if (v instanceof Date) return [v.getMonth() + 1, v.getDate()];
+  const m = String(v).trim().match(/^(\d{1,2})[-\/](\d{1,2})$/);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+// Start is inclusive, end is exclusive (posting is active again on the end date).
+// Handles windows that wrap the new year, e.g. 11-15 → 03-01.
+function inInactiveSeason_(d, start, end) {
+  if (!start || !end) return false;
+  const md = (d.getMonth() + 1) * 100 + d.getDate();
+  const s = start[0] * 100 + start[1], e = end[0] * 100 + end[1];
+  return s <= e ? (md >= s && md < e) : (md >= s || md < e);
 }
 function ensureConfigKeys_(ss, kvs) {
   const sh = ss.getSheetByName('Config');

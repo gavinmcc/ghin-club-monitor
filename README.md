@@ -45,6 +45,9 @@ list of recipients, on demand or on a weekly schedule.
 | `email_recipients` | — | Comma- or semicolon-separated recipient list |
 | `email_subject` | "GHIN Club Posting Dashboard" | Email subject prefix |
 | `email_send_on_refresh` | `false` | If `true`, emails after each refresh |
+| `paused_until` | _(empty)_ | `yyyy-MM-dd`. Scheduled refreshes do nothing before this date (e.g. off-season when posting is suspended). Manual **Refresh now** still runs. |
+| `inactive_season_start` | `11-15` | `MM-dd`. Start of the yearly inactive posting season (inclusive). Scheduled refreshes skip from here… |
+| `inactive_season_end` | `03-01` | …until this `MM-dd` (exclusive). Defaults follow [WA Golf](https://wagolf.org/news/inactive-score-posting-season-begins-november-15). Clear both to disable. |
 
 ## How it works
 
