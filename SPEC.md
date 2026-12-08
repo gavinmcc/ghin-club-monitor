@@ -178,6 +178,9 @@ Key/value pairs. Row 1 is a header (`key`, `value`). All other rows are
 | `email_subject` | string | `"GHIN Club Posting Dashboard"` | Subject line prefix |
 | `email_send_on_refresh` | string | `"false"` | If `"true"`, auto-emails after each refresh |
 | `exceptional_threshold` | number | `-5` | Net-to-par threshold for yellow highlighting. Scores at or below this value are highlighted. |
+| `paused_until` | date / `yyyy-MM-dd` | _(empty)_ | Scheduled (trigger) runs exit early before this date. Manual runs ignore it. |
+| `inactive_season_start` | `MM-dd` | `11-15` | Start (inclusive) of a yearly window in which scheduled runs exit early. Default is WA Golf's inactive season. |
+| `inactive_season_end` | `MM-dd` | `03-01` | End (exclusive) of that window. Window may wrap the new year. Clear both to disable. |
 
 `ensureConfigKeys_` is called on every `firstTimeSetup` run and appends any
 missing keys without overwriting existing ones (idempotent).
@@ -246,6 +249,15 @@ Row 1 is frozen. Columns auto-resized on every refresh.
 Always fetch scores with `from_date_played` = today − 365 days, `per_page` =
 `scores_per_golfer` (default 20). This covers the full USGA handicap revision
 window (best 8 of 20 most recent differentials).
+
+The date filter is not applied to every bucket in the response, so older
+rounds can be returned. Inactivity omission (§5.3) uses the latest `played_at`
+in the response; only if the response is empty is a second fetch made with
+`from_date_played` = today − 730 days.
+
+Manual runs (no trigger event) send the auto-email only to
+`Session.getActiveUser()` with a `[TEST] ` subject prefix; trigger runs send to
+`email_recipients`.
 
 ### 5.2 Net-to-par calculation
 

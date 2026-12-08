@@ -8,14 +8,23 @@ once it's set up.
 
 For each golfer in the roster, pulls recent rounds from GHIN and surfaces:
 
+- Current handicap index
 - Last post date + days since
 - Posts in the last 30 / 90 days
 - Average gap between rounds
 - Home vs away ratio (a soft sandbagger tell)
-- Status flag (`OK` / `Slow` / `Inactive` / `Mostly away — check`)
+- Status flag (`OK` / `Slow` / `Inactive` / `No scores in last year` /
+  `Mostly away — check`)
+- Last 5 net-to-par 18-hole scores, highlighted yellow if any is at or below
+  `exceptional_threshold` (default −5)
+
+Golfers who haven't played a round in the last 2 years (or have never posted)
+are left off the report automatically. They stay on the Roster and reappear
+as soon as they post again.
 
 Optionally emails the dashboard as a color-coded HTML table to a configurable
-list of recipients, on demand or on a weekly schedule.
+list of recipients, on demand or on a weekly schedule. The weekly schedule
+skips the off-season when score posting is inactive.
 
 ## Setup
 
@@ -29,9 +38,44 @@ list of recipients, on demand or on a weekly schedule.
    - `static_token` — capture from ghin.com (see [Capturing the bearer token](#capturing-the-bearer-token))
    - `email_recipients` — comma-separated emails for the digest (optional)
    - `email_send_on_refresh` — `true` to auto-email after each refresh
+   - `inactive_season_start` / `inactive_season_end` — **check these for your
+     area.** The defaults (`11-15` → `03-01`) are Washington Golf's inactive
+     posting season. Look up your state/regional association's dates, or clear
+     both to run year-round.
 6. Paste GHIN numbers + names into the **Roster** sheet.
-7. **GHIN → Refresh now**. The Dashboard and RawScores tabs populate.
-8. **GHIN → Set up weekly refresh** to schedule it (Mondays ~5 AM).
+7. **GHIN → Refresh now**. The Dashboard and RawScores tabs populate, and (if
+   `email_send_on_refresh` is `true`) a `[TEST]` email comes to you only.
+8. **GHIN → Set up weekly refresh** to schedule it (Mondays ~5 AM). Scheduled
+   runs email everyone in `email_recipients`.
+
+## Menu
+
+| Item | What it does | Who gets email |
+|---|---|---|
+| **Refresh now** | Fetch scores and rebuild the Dashboard. Ignores the off-season pause. | Only you, `[TEST]` subject (if `email_send_on_refresh` is `true`) |
+| **Refresh (debug — email me)** | Same, plus a step-by-step trace in the email | Only you |
+| **Email dashboard now** | Send the current Dashboard without refreshing | Everyone in `email_recipients` |
+| **Set up weekly refresh** | Install (or replace) the Monday ~5 AM trigger | Scheduled runs: everyone in `email_recipients` |
+| **First-time setup** | Create missing sheets and Config keys. Safe to re-run. | — |
+
+## Updating the code
+
+Replace `Code.gs` in the Apps Script editor (or `clasp push` — see below),
+reload the Sheet, then run **GHIN → First-time setup** to add any new Config
+keys. Existing values are left alone. The weekly trigger doesn't need to be
+reinstalled.
+
+To deploy from a clone with [clasp](https://github.com/google/clasp), replace
+the `scriptId` in `.clasp.json` with your own (Apps Script editor → Project
+Settings → Script ID), then:
+
+```
+npx @google/clasp login
+npx @google/clasp push
+```
+
+clasp needs the Apps Script API enabled at
+<https://script.google.com/home/usersettings>.
 
 ## Configuration
 
@@ -44,6 +88,7 @@ list of recipients, on demand or on a weekly schedule.
 | `scores_per_golfer` | 20 | Max scores to fetch per golfer |
 | `email_recipients` | — | Comma- or semicolon-separated recipient list |
 | `email_subject` | "GHIN Club Posting Dashboard" | Email subject prefix |
+| `exceptional_threshold` | `-5` | Net-to-par at or below which a recent score is highlighted yellow |
 | `email_send_on_refresh` | `false` | If `true`, emails after each refresh. Scheduled runs go to `email_recipients`; **Refresh now** from the menu is a test run and emails only you, with a `[TEST]` subject. |
 | `paused_until` | _(empty)_ | `yyyy-MM-dd`. Scheduled refreshes do nothing before this date (e.g. off-season when posting is suspended). Manual **Refresh now** still runs. |
 | `inactive_season_start` | `11-15` | `MM-dd`. Start of the yearly inactive posting season (inclusive). Scheduled refreshes skip from here… |
@@ -58,8 +103,11 @@ script:
    per-user JWT.
 2. GETs `/api/v1/golfers/{ghin}/scores.json` for each roster member, merging
    `recent_scores` + `revision_scores` (typically the last ~21 rounds — the
-   current handicap revision window).
-3. Computes posting stats and writes to the Dashboard.
+   current handicap revision window). The `from_date_played` filter isn't
+   applied to every bucket, so older rounds can come back too; inactivity is
+   judged from the actual `played_at` dates.
+3. Skips golfers whose most recent round is more than 730 days old (or who
+   have none), computes posting stats for the rest, and writes the Dashboard.
 
 ## Capturing the bearer token
 
